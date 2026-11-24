@@ -108,19 +108,10 @@ pub fn parse_session_api_key(raw_token: &str) -> Option<SessionMeta> {
 
 /// Extracts session metadata from request headers (`Authorization: Bearer gyro:...` or `x-goog-api-key`).
 pub fn extract_session_from_headers(headers: &axum::http::HeaderMap) -> Option<SessionMeta> {
-    if let Some(auth) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(meta) = parse_session_api_key(auth)
-    {
-        return Some(meta);
-    }
-    if let Some(key) = headers.get("x-goog-api-key").and_then(|v| v.to_str().ok())
-        && let Some(meta) = parse_session_api_key(key)
-    {
-        return Some(meta);
-    }
-    None
+    [axum::http::header::AUTHORIZATION.as_str(), "x-goog-api-key"]
+        .into_iter()
+        .filter_map(|name| headers.get(name).and_then(|v| v.to_str().ok()))
+        .find_map(parse_session_api_key)
 }
 
 /// Returns `true` if the OS process with the given `pid` is currently alive.

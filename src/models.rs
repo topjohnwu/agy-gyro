@@ -183,6 +183,12 @@ impl GeminiModelInfo {
     pub fn id(&self) -> &str {
         self.name.trim().trim_start_matches("models/")
     }
+
+    fn supports_generate_content(&self) -> bool {
+        self.supported_generation_methods
+            .iter()
+            .any(|method| method == "generateContent")
+    }
 }
 
 fn capitalize_ascii_word(word: &str) -> String {
@@ -252,14 +258,8 @@ pub fn normalize_model_id(raw: &str) -> String {
 /// Extracts the model name from a Gemini API request path
 /// (e.g. `/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse` -> `gemini-4-argon`).
 pub fn extract_model_from_path(path_and_query: &str) -> Option<String> {
-    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
-    let after_models = path.split("/models/").nth(1)?;
-    let model_part = after_models.split([':', '/']).next()?;
-    if model_part.is_empty() {
-        None
-    } else {
-        Some(normalize_model_id(model_part))
-    }
+    let parts = ModelsPathParts::parse(path_and_query)?;
+    (!parts.model.is_empty()).then(|| normalize_model_id(parts.model))
 }
 
 struct ModelsPathParts<'a> {
@@ -291,22 +291,6 @@ impl<'a> ModelsPathParts<'a> {
             None => format!("{}/models/{}{}", self.prefix, model, self.rest_path),
         }
     }
-}
-
-/// Strips a trailing `-<effort>` suffix from the model segment of a Gemini API request path
-/// (e.g. `/v1beta/models/gemini-4-argon-medium:streamGenerateContent?alt=sse` ->
-/// `("/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse", Some("medium"))`).
-pub fn rewrite_request_path_and_extract_effort(
-    path_and_query: &str,
-) -> (String, Option<&'static str>) {
-    if let Some(parts) = ModelsPathParts::parse(path_and_query)
-        && let Some((base, effort)) = split_effort_suffix(parts.model)
-        && base.starts_with("gemini-")
-    {
-        return (parts.format_with_model(base), Some(effort));
-    }
-
-    (path_and_query.to_string(), None)
 }
 
 /// Resolves the best available upstream Gemini planner model from `gateway_models` using
@@ -349,13 +333,14 @@ pub fn resolve_orchestrator_fallback_model(
 ///   best available upstream planner model in `gateway_models()`, defaulting effort to `"high"`.
 /// - Other effort-suffixed `gemini-*` models are stripped to their base ID with the extracted
 ///   effort level, without evaluating `gateway_models()`.
-pub fn rewrite_proxy_request_path<F>(
+pub fn rewrite_proxy_request_path<F, M>(
     path_and_query: &str,
     rules: &ModelRules,
     gateway_models: F,
 ) -> (String, Option<&'static str>)
 where
-    F: FnOnce() -> Vec<GatewayModelEntry>,
+    F: FnOnce() -> M,
+    M: AsRef<[GatewayModelEntry]>,
 {
     let Some(parts) = ModelsPathParts::parse(path_and_query) else {
         return (path_and_query.to_string(), None);
@@ -367,7 +352,7 @@ where
     };
 
     if base == rules.orchestrator.model_id {
-        let target_model = resolve_orchestrator_fallback_model(&gateway_models(), rules);
+        let target_model = resolve_orchestrator_fallback_model(gateway_models().as_ref(), rules);
         return (
             parts.format_with_model(&target_model),
             Some(effort.unwrap_or("high")),
@@ -469,16 +454,9 @@ pub fn filter_core_gemini_models(
         .iter()
         .filter(|m| {
             let id = m.id();
-            if !id.starts_with("gemini-") {
-                return false;
-            }
-            if m.thinking != Some(true) {
-                return false;
-            }
-            if !m
-                .supported_generation_methods
-                .iter()
-                .any(|method| method == "generateContent")
+            if !id.starts_with("gemini-")
+                || m.thinking != Some(true)
+                || !m.supports_generate_content()
             {
                 return false;
             }
@@ -504,9 +482,7 @@ pub fn filter_core_gemini_models(
                 id.starts_with("gemini-")
                     && id.ends_with("-flash-image")
                     && !id.contains("-preview")
-                    && m.supported_generation_methods
-                        .iter()
-                        .any(|method| method == "generateContent")
+                    && m.supports_generate_content()
             })
             .cloned();
         if let Some(image_model) = latest_image {
@@ -522,9 +498,7 @@ pub fn filter_core_gemini_models(
                     && id.ends_with("-flash-lite")
                     && !id.contains("-preview")
                     && m.thinking == Some(true)
-                    && m.supported_generation_methods
-                        .iter()
-                        .any(|method| method == "generateContent")
+                    && m.supports_generate_content()
             })
             .cloned();
         if let Some(lite_model) = latest_flash_lite {
@@ -636,19 +610,23 @@ pub async fn fetch_upstream_gemini_models(
     config: &Config,
 ) -> Result<Vec<GeminiModelInfo>, String> {
     let api_key = config.api_key.trim();
-    let upstream_base = config.upstream.trim_end_matches('/');
+    let endpoint = format!("{}/v1beta/models", config.upstream.trim_end_matches('/'));
     let mut all_models = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
-        let mut url = format!("{}/v1beta/models?pageSize=100", upstream_base);
-        if let Some(ref token) = page_token {
-            url.push_str("&pageToken=");
-            url.push_str(token);
+        let mut url = reqwest::Url::parse(&endpoint)
+            .map_err(|e| format!("Invalid models URL {}: {}", endpoint, e))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("pageSize", "100");
+            if let Some(ref token) = page_token {
+                pairs.append_pair("pageToken", token);
+            }
         }
 
         let res = match client
-            .get(&url)
+            .get(url.clone())
             .header("x-goog-api-key", api_key)
             .timeout(Duration::from_secs(10))
             .send()
@@ -975,20 +953,9 @@ mod tests {
             rewrite_proxy_request_path(
                 "/v1beta/models/gemini-4-argon-medium:streamGenerateContent?alt=sse",
                 rules,
-                || panic!("gateway_models should not be read for non-orchestrator paths")
-            ),
-            (
-                "/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse".to_string(),
-                Some("medium")
-            )
-        );
-    }
-
-    #[test]
-    fn test_rewrite_request_path_and_extract_effort() {
-        assert_eq!(
-            rewrite_request_path_and_extract_effort(
-                "/v1beta/models/gemini-4-argon-medium:streamGenerateContent?alt=sse"
+                || -> Vec<GatewayModelEntry> {
+                    panic!("gateway_models should not be read for non-orchestrator paths")
+                }
             ),
             (
                 "/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse".to_string(),
@@ -996,8 +963,12 @@ mod tests {
             )
         );
         assert_eq!(
-            rewrite_request_path_and_extract_effort(
-                "/v1beta/models/gemini-4-hydrogen-xhigh:streamGenerateContent?alt=sse"
+            rewrite_proxy_request_path(
+                "/v1beta/models/gemini-4-hydrogen-xhigh:streamGenerateContent?alt=sse",
+                rules,
+                || -> Vec<GatewayModelEntry> {
+                    panic!("gateway_models should not be read for non-orchestrator paths")
+                }
             ),
             (
                 "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse".to_string(),
@@ -1005,8 +976,12 @@ mod tests {
             )
         );
         assert_eq!(
-            rewrite_request_path_and_extract_effort(
-                "/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse"
+            rewrite_proxy_request_path(
+                "/v1beta/models/gemini-4-neon-xhigh:streamGenerateContent?alt=sse",
+                rules,
+                || -> Vec<GatewayModelEntry> {
+                    panic!("gateway_models should not be read for non-orchestrator paths")
+                }
             ),
             (
                 "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse".to_string(),
@@ -1014,8 +989,12 @@ mod tests {
             )
         );
         assert_eq!(
-            rewrite_request_path_and_extract_effort(
-                "/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse"
+            rewrite_proxy_request_path(
+                "/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse",
+                rules,
+                || -> Vec<GatewayModelEntry> {
+                    panic!("gateway_models should not be read for non-orchestrator paths")
+                }
             ),
             (
                 "/v1beta/models/gemini-4-argon:streamGenerateContent?alt=sse".to_string(),

@@ -162,42 +162,30 @@ pub fn resolve_app_target(configured: Option<&str>) -> Result<AppLaunchTarget, S
         Ok(resolve_macos_target(configured))
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     {
         if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(AppLaunchTarget::DirectExecutable(expand_tilde(raw)));
         }
-        let candidates = windows_default_candidates();
-        find_executable_from_candidates(
-            &candidates,
+
+        #[cfg(target_os = "windows")]
+        let found = find_executable_from_candidates(
+            &windows_default_candidates(),
             &["Antigravity.exe", "antigravity.exe"],
             std::env::var_os("PATH").as_deref(),
-        )
-        .map(AppLaunchTarget::DirectExecutable)
-        .ok_or_else(|| {
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        let found = {
+            let path_env = std::env::var_os("PATH");
+            find_in_path(&["antigravity", "antigravity-desktop"], path_env.as_deref())
+                .or_else(|| find_executable_from_candidates(&linux_default_candidates(), &[], None))
+        };
+
+        found.map(AppLaunchTarget::DirectExecutable).ok_or_else(|| {
             "unable to locate Antigravity desktop app: set AGY_GYRO_APP_PATH or configure `app_path` in ~/.gemini/config/agy-gyro.toml"
                 .to_string()
         })
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(AppLaunchTarget::DirectExecutable(expand_tilde(raw)));
-        }
-        let path_env = std::env::var_os("PATH");
-        if let Some(found) =
-            find_in_path(&["antigravity", "antigravity-desktop"], path_env.as_deref())
-        {
-            return Ok(AppLaunchTarget::DirectExecutable(found));
-        }
-        let candidates = linux_default_candidates();
-        find_executable_from_candidates(&candidates, &[], None)
-            .map(AppLaunchTarget::DirectExecutable)
-            .ok_or_else(|| {
-                "unable to locate Antigravity desktop app: set AGY_GYRO_APP_PATH or configure `app_path` in ~/.gemini/config/agy-gyro.toml"
-                    .to_string()
-            })
     }
 }
 

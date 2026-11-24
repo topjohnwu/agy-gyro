@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use reqwest::StatusCode;
+use serde::Deserialize;
+use std::borrow::Cow;
 use std::time::{Duration, SystemTime};
 
 /// Checks if an HTTP status code is retriable according to Gemini API guidance.
@@ -40,9 +42,6 @@ pub fn parse_retry_after(header_value: &str) -> Option<Duration> {
     None
 }
 
-use serde::Deserialize;
-use std::borrow::Cow;
-
 #[derive(Deserialize)]
 #[serde(bound(deserialize = "'de: 'a"))]
 struct GeminiErrorDetails<'a> {
@@ -57,19 +56,18 @@ struct GeminiErrorWrapper<'a> {
     error: GeminiErrorDetails<'a>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, bound(deserialize = "'de: 'a"))]
-enum GeminiStreamError<'a> {
-    Single(GeminiErrorWrapper<'a>),
-    Array(Vec<GeminiErrorWrapper<'a>>),
-}
-
 fn parse_json_error(json_str: &str) -> Option<(StatusCode, String)> {
-    let parsed: GeminiStreamError = serde_json::from_str(json_str).ok()?;
-    let error_obj = match &parsed {
-        GeminiStreamError::Single(w) => &w.error,
-        GeminiStreamError::Array(arr) => &arr.first()?.error,
+    let wrapper: GeminiErrorWrapper = if json_str.starts_with('[') {
+        serde_json::from_str::<Vec<GeminiErrorWrapper>>(json_str)
+            .ok()?
+            .into_iter()
+            .next()?
+    } else if json_str.starts_with('{') {
+        serde_json::from_str::<GeminiErrorWrapper>(json_str).ok()?
+    } else {
+        return None;
     };
+    let error_obj = &wrapper.error;
 
     let message = error_obj
         .message
@@ -78,7 +76,7 @@ fn parse_json_error(json_str: &str) -> Option<(StatusCode, String)> {
         .to_string();
 
     let code_num = if let Some(code) = error_obj.code {
-        code as u16
+        u16::try_from(code).ok()?
     } else if let Some(status_str) = error_obj.status.as_deref() {
         match status_str {
             "UNAVAILABLE" => 503,
@@ -101,6 +99,9 @@ fn parse_json_error(json_str: &str) -> Option<(StatusCode, String)> {
 /// Extracts error code and message from in-stream JSON or SSE event chunks.
 pub fn parse_in_stream_error(bytes: &[u8]) -> Option<(StatusCode, String)> {
     let text = std::str::from_utf8(bytes).ok()?;
+    if !text.contains("\"error\"") {
+        return None;
+    }
 
     // First check line-by-line in case multiple SSE events or lines are packed in a single chunk
     for line in text.lines() {
@@ -142,8 +143,8 @@ pub fn calculate_backoff(
         return delay.min(max_delay);
     }
 
-    let multiplier = 2u64.saturating_pow(attempt);
-    let raw_delay = initial_delay.saturating_mul(multiplier as u32);
+    let multiplier = 2u32.saturating_pow(attempt);
+    let raw_delay = initial_delay.saturating_mul(multiplier);
     let capped_delay = raw_delay.min(max_delay);
 
     if !with_jitter {

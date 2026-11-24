@@ -10,6 +10,7 @@ pub fn short_build_id(id: &str) -> &str {
 
 pub mod app;
 pub mod config;
+pub mod logs;
 pub mod models;
 pub mod pricing;
 pub mod proxy;

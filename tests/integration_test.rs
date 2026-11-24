@@ -47,7 +47,7 @@ async fn spawn_test_proxy_with_keep_alive(
     };
 
     let client = build_http_client(&config).unwrap();
-    let pricing = agy_gyro::usage::parse_models_dev_pricing(
+    let pricing = agy_gyro::pricing::parse_models_dev_pricing(
         r#"{
             "google": {
                 "models": {
@@ -606,9 +606,8 @@ async fn test_run_wrapper_executes_child_and_propagates_exit_code() {
 
 #[tokio::test]
 async fn test_fetch_gateway_models_fetches_and_expands_models() {
-    use agy_gyro::proxy::{
-        GatewayModelsResponse, ModelRules, ProxyState, create_router, fetch_gateway_models,
-    };
+    use agy_gyro::models::{GatewayModelsResponse, ModelRules, fetch_gateway_models};
+    use agy_gyro::proxy::{ProxyState, create_router};
 
     let mock_server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -823,9 +822,8 @@ async fn test_fetch_gateway_models_fetches_and_expands_models() {
 
 #[tokio::test]
 async fn test_models_endpoint_requires_backend_and_recovers_after_failure() {
-    use agy_gyro::proxy::{
-        GatewayModelsResponse, ModelRules, ProxyState, create_router, fetch_gateway_models,
-    };
+    use agy_gyro::models::{GatewayModelsResponse, ModelRules, fetch_gateway_models};
+    use agy_gyro::proxy::{ProxyState, create_router};
 
     let mock_server = MockServer::start().await;
 
@@ -1918,8 +1916,8 @@ fn test_cli_parse_monitor_subcommand_without_api_key() {
 
 #[tokio::test]
 async fn test_multi_session_registration_attribution_and_exit() {
+    use agy_gyro::session::{format_session_api_key, generate_session_uuid};
     use agy_gyro::tui::{fetch_usage_snapshot, reset_remote_session_usage};
-    use agy_gyro::usage::{format_session_api_key, generate_session_uuid};
 
     let mock_server = MockServer::start().await;
 
@@ -2116,9 +2114,10 @@ async fn test_server_and_stop_subcommands_spawn_and_stop_background_daemon() {
 
 #[tokio::test]
 async fn test_new_session_refetches_model_catalog_and_pricing() {
-    use agy_gyro::proxy::{DaemonStatusResponse, GatewayModelsResponse};
+    use agy_gyro::models::GatewayModelsResponse;
+    use agy_gyro::proxy::DaemonStatusResponse;
+    use agy_gyro::session::{format_session_api_key, generate_session_uuid};
     use agy_gyro::tui::fetch_usage_snapshot;
-    use agy_gyro::usage::{format_session_api_key, generate_session_uuid};
 
     let mock_server = MockServer::start().await;
 
@@ -2602,7 +2601,7 @@ async fn test_runtime_buffer_toggle_switches_buffering_in_real_time() {
 
 #[tokio::test]
 async fn test_logs_sse_streams_incremental_appends_and_resyncs_on_reset() {
-    use agy_gyro::usage::LogStreamEvent;
+    use agy_gyro::logs::LogStreamEvent;
     use futures_util::StreamExt;
 
     let config = Config {
@@ -2624,13 +2623,13 @@ async fn test_logs_sse_streams_incremental_appends_and_resyncs_on_reset() {
 
     let client = Client::new();
 
-    let s1 = agy_gyro::usage::SessionMeta {
-        id: agy_gyro::usage::generate_session_uuid(),
+    let s1 = agy_gyro::session::SessionMeta {
+        id: agy_gyro::session::generate_session_uuid(),
         label: "sess-one".to_string(),
         pid: None,
     };
-    let s2 = agy_gyro::usage::SessionMeta {
-        id: agy_gyro::usage::generate_session_uuid(),
+    let s2 = agy_gyro::session::SessionMeta {
+        id: agy_gyro::session::generate_session_uuid(),
         label: "sess-two".to_string(),
         pid: None,
     };

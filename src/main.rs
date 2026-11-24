@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use agy_gyro::config::{Cli, Commands, Config};
+use agy_gyro::logs::UsageLogLayer;
 use agy_gyro::proxy::{ProxyState, create_router};
 use agy_gyro::runner::{run_app, run_wrapper, start_daemon, stop_daemon};
 use agy_gyro::tui::run_monitor;
-use agy_gyro::usage::UsageLogLayer;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;

@@ -201,6 +201,13 @@ impl Config {
     }
 }
 
+fn strip_arg_separator(args: &[String]) -> Vec<String> {
+    match args.split_first() {
+        Some((first, rest)) if first == "--" => rest.to_vec(),
+        _ => args.to_vec(),
+    }
+}
+
 impl Cli {
     /// Loads action from the first CLI argument and settings from environment variables
     /// and `~/.gemini/config/agy-gyro.toml`, exiting on error.
@@ -242,31 +249,37 @@ impl Cli {
             None => FileConfig::default(),
         };
 
+        let defaults = Config::default();
+
         let host = env_non_empty(ENV_HOST)
             .or(file_config.host)
-            .unwrap_or_else(|| "127.0.0.1".to_string());
+            .unwrap_or(defaults.host);
         let port = env_parse::<u16>(ENV_PORT)?
             .or(file_config.port)
-            .unwrap_or(DEFAULT_PORT);
-        let max_retries = file_config.max_retries.unwrap_or(15);
-        let initial_delay_ms = file_config.initial_delay_ms.unwrap_or(1000);
-        let max_delay_ms = file_config.max_delay_ms.unwrap_or(60000);
-        let no_jitter = file_config.no_jitter.unwrap_or(false);
-        let buffer = file_config.buffer.unwrap_or(false);
-        let request_timeout_secs = file_config.request_timeout_secs.unwrap_or(600);
+            .unwrap_or(defaults.port);
+        let max_retries = file_config.max_retries.unwrap_or(defaults.max_retries);
+        let initial_delay_ms = file_config
+            .initial_delay_ms
+            .unwrap_or(defaults.initial_delay_ms);
+        let max_delay_ms = file_config.max_delay_ms.unwrap_or(defaults.max_delay_ms);
+        let no_jitter = file_config.no_jitter.unwrap_or(defaults.no_jitter);
+        let buffer = file_config.buffer.unwrap_or(defaults.buffer);
+        let request_timeout_secs = file_config
+            .request_timeout_secs
+            .unwrap_or(defaults.request_timeout_secs);
         let api_key = env_non_empty(ENV_GEMINI_API_KEY)
             .or(file_config.api_key)
-            .unwrap_or_default();
+            .unwrap_or(defaults.api_key);
         let agy_path = env_non_empty(ENV_AGY_PATH)
             .or(file_config.agy_path)
-            .unwrap_or_else(|| "agy".to_string());
+            .unwrap_or(defaults.agy_path);
         let app_path = env_non_empty(ENV_APP_PATH).or(file_config.app_path);
         let log_file = file_config.log_file;
 
         let config = Config {
             host,
             port,
-            upstream: "https://generativelanguage.googleapis.com".to_string(),
+            upstream: defaults.upstream,
             max_retries,
             initial_delay_ms,
             max_delay_ms,
@@ -283,23 +296,8 @@ impl Cli {
             Some("server") => Commands::Server,
             Some("monitor") => Commands::Monitor,
             Some("stop") => Commands::Stop,
-            Some("app") => {
-                let rest = &args[1..];
-                let app_args = if rest.first().map(|s| s.as_str()) == Some("--") {
-                    rest[1..].to_vec()
-                } else {
-                    rest.to_vec()
-                };
-                Commands::App(app_args)
-            }
-            _ => {
-                let agy_args = if args.first().map(|s| s.as_str()) == Some("--") {
-                    args[1..].to_vec()
-                } else {
-                    args
-                };
-                Commands::Run(agy_args)
-            }
+            Some("app") => Commands::App(strip_arg_separator(&args[1..])),
+            _ => Commands::Run(strip_arg_separator(&args)),
         };
 
         let requires_api_key = matches!(

@@ -3,7 +3,7 @@
 use crate::app::{APP_SESSION_ID, APP_SESSION_LABEL, launch_app, resolve_app_target};
 use crate::config::{Config, connect_host};
 use crate::proxy::{DaemonStatusResponse, ShutdownResponse};
-use crate::usage::{
+use crate::session::{
     format_session_api_key, generate_session_uuid, is_pid_alive, sanitize_session_label,
 };
 use std::path::{Path, PathBuf};
@@ -238,6 +238,52 @@ enum DaemonLaunchOutcome {
     Restarted { old_pid: u32 },
 }
 
+async fn restart_mismatched_daemon(
+    client: &reqwest::Client,
+    daemon_url: &str,
+    status: &DaemonStatusResponse,
+    expected_build_id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server_id = status
+        .build_id
+        .as_deref()
+        .map(crate::short_build_id)
+        .unwrap_or("unknown");
+    eprintln!(
+        "agy-gyro: server build id mismatch (server={}, client={}); restarting daemon (pid={})...",
+        server_id,
+        crate::short_build_id(expected_build_id),
+        status.pid
+    );
+    shutdown_daemon_for_restart(client, daemon_url, status.pid).await
+}
+
+async fn spawn_and_wait_daemon(
+    client: &reqwest::Client,
+    config: &Config,
+    port: u16,
+    daemon_url: &str,
+    expected_build_id: &str,
+) -> Result<DaemonStatusResponse, Box<dyn std::error::Error>> {
+    spawn_background_daemon(config, port)?;
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(status) = try_fetch_daemon_status(client, daemon_url, false).await
+            && build_id_matches(status.build_id.as_deref(), expected_build_id)
+        {
+            return Ok(status);
+        }
+    }
+
+    Err(format!(
+        "Timed out waiting for background agy-gyro daemon on {}",
+        daemon_url
+    )
+    .into())
+}
+
 /// Probes the configured daemon address; if unreachable, spawns the background daemon.
 /// If a daemon is already running with a mismatched build ID, kills and restarts it automatically.
 /// When `refresh_if_running` is `true` and an already-running daemon matches the current build ID,
@@ -270,18 +316,7 @@ async fn ensure_daemon_status(
             return Ok((daemon_url, status, DaemonLaunchOutcome::AlreadyRunning));
         }
         Ok(status) => {
-            let server_id = status
-                .build_id
-                .as_deref()
-                .map(crate::short_build_id)
-                .unwrap_or("unknown");
-            eprintln!(
-                "agy-gyro: server build id mismatch (server={}, client={}); restarting daemon (pid={})...",
-                server_id,
-                crate::short_build_id(expected_build_id),
-                status.pid
-            );
-            shutdown_daemon_for_restart(&client, &daemon_url, status.pid).await?;
+            restart_mismatched_daemon(&client, &daemon_url, &status, expected_build_id).await?;
             DaemonLaunchOutcome::Restarted {
                 old_pid: status.pid,
             }
@@ -289,23 +324,9 @@ async fn ensure_daemon_status(
         Err(_) => DaemonLaunchOutcome::Started,
     };
 
-    spawn_background_daemon(config, port)?;
-
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        if let Ok(status) = try_fetch_daemon_status(&client, &daemon_url, false).await
-            && build_id_matches(status.build_id.as_deref(), expected_build_id)
-        {
-            return Ok((daemon_url, status, outcome));
-        }
-    }
-
-    Err(format!(
-        "Timed out waiting for background agy-gyro daemon on {}",
-        daemon_url
-    )
-    .into())
+    let status =
+        spawn_and_wait_daemon(&client, config, port, &daemon_url, expected_build_id).await?;
+    Ok((daemon_url, status, outcome))
 }
 
 /// Ensures the background `agy-gyro` daemon is running on the configured port without blocking.
@@ -352,12 +373,14 @@ pub async fn restart_daemon_if_build_mismatch(
         return Ok(false);
     };
 
-    if build_id_matches(status.build_id.as_deref(), crate::BUILD_ID) {
+    let expected_build_id = crate::BUILD_ID;
+    if build_id_matches(status.build_id.as_deref(), expected_build_id) {
         return Ok(false);
     }
 
-    let (_, _, outcome) = ensure_daemon_status(config, false).await?;
-    Ok(matches!(outcome, DaemonLaunchOutcome::Restarted { .. }))
+    restart_mismatched_daemon(&client, &daemon_url, &status, expected_build_id).await?;
+    spawn_and_wait_daemon(&client, config, config.port, &daemon_url, expected_build_id).await?;
+    Ok(true)
 }
 
 fn ensure_daemon_blocking(config: &Config) -> Result<String, Box<dyn std::error::Error>> {

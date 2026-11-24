@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-pub use crate::models::{extract_model_from_path, normalize_model_id, strip_effort_suffix};
-pub use crate::pricing::{
-    CostBreakdown, DEFAULT_PRICING_URL, ModelPricing, PricingTable, fetch_model_pricing,
-    parse_models_dev_pricing, try_fetch_model_pricing,
-};
-pub use crate::session::{
-    SessionMeta, extract_session_from_headers, format_session_api_key, generate_session_uuid,
-    is_pid_alive, parse_session_api_key, sanitize_session_label, short_session_id,
-};
+use crate::logs::{LogEntry, LogStore, LogStreamCursor, LogStreamEvent};
+use crate::models::normalize_model_id;
+use crate::pricing::{CostBreakdown, ModelPricing, PricingTable};
+use crate::session::{SessionMeta, is_pid_alive, short_session_id};
 
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::info;
-use tracing_subscriber::registry::LookupSpan;
-
-/// Maximum number of real-time log entries retained in the log ring buffer.
-pub const MAX_LOG_ENTRIES: usize = 10_000;
 
 /// Raw `usageMetadata` fields returned in Gemini `generateContent` / `streamGenerateContent` JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,13 +97,6 @@ struct GeminiResponseEnvelope {
     model_version: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum GeminiPayloadEnvelope {
-    Single(GeminiResponseEnvelope),
-    Array(Vec<GeminiResponseEnvelope>),
-}
-
 /// Maximum size (8 MiB) buffered for non-SSE multi-line JSON fallback extraction.
 const MAX_FALLBACK_JSON_BYTES: usize = 8 * 1024 * 1024;
 
@@ -124,6 +108,7 @@ pub struct StreamUsageExtractor {
     pub model_version: Option<String>,
     found_usage: bool,
     saw_sse_data: bool,
+    fallback_overflow: bool,
     line_buf: Vec<u8>,
     raw_fallback_buf: Vec<u8>,
 }
@@ -137,15 +122,16 @@ impl StreamUsageExtractor {
         if !json_str.contains("usageMetadata") && !json_str.contains("modelVersion") {
             return;
         }
-        if let Ok(parsed) = serde_json::from_str::<GeminiPayloadEnvelope>(json_str) {
-            match parsed {
-                GeminiPayloadEnvelope::Single(env) => self.apply_envelope(env),
-                GeminiPayloadEnvelope::Array(arr) => {
-                    for env in arr {
-                        self.apply_envelope(env);
-                    }
+        if json_str.starts_with('[') {
+            if let Ok(arr) = serde_json::from_str::<Vec<GeminiResponseEnvelope>>(json_str) {
+                for env in arr {
+                    self.apply_envelope(env);
                 }
             }
+        } else if json_str.starts_with('{')
+            && let Ok(env) = serde_json::from_str::<GeminiResponseEnvelope>(json_str)
+        {
+            self.apply_envelope(env);
         }
     }
 
@@ -156,6 +142,7 @@ impl StreamUsageExtractor {
         if let Some(u) = env.usage_metadata {
             self.usage.merge_cumulative(&u);
             self.found_usage = true;
+            self.raw_fallback_buf = Vec::new();
         }
     }
 
@@ -166,7 +153,7 @@ impl StreamUsageExtractor {
         }
         let json_candidate = if let Some(rest) = trimmed.strip_prefix("data:") {
             self.saw_sse_data = true;
-            self.raw_fallback_buf.clear();
+            self.raw_fallback_buf = Vec::new();
             rest.trim()
         } else {
             trimmed
@@ -178,48 +165,50 @@ impl StreamUsageExtractor {
 
     /// Feeds a raw response chunk into the extractor.
     pub fn feed_chunk(&mut self, chunk: &[u8]) {
-        if !self.saw_sse_data
-            && self.raw_fallback_buf.len().saturating_add(chunk.len()) <= MAX_FALLBACK_JSON_BYTES
-        {
-            self.raw_fallback_buf.extend_from_slice(chunk);
+        if !self.saw_sse_data && !self.found_usage && !self.fallback_overflow {
+            if self.raw_fallback_buf.len().saturating_add(chunk.len()) <= MAX_FALLBACK_JSON_BYTES {
+                self.raw_fallback_buf.extend_from_slice(chunk);
+            } else {
+                self.fallback_overflow = true;
+                self.raw_fallback_buf = Vec::new();
+            }
         }
 
-        self.line_buf.extend_from_slice(chunk);
+        let mut buf = std::mem::take(&mut self.line_buf);
+        buf.extend_from_slice(chunk);
 
-        while let Some(newline_idx) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&self.line_buf[..newline_idx]).into_owned();
-            self.line_buf.drain(..=newline_idx);
+        let mut start = 0;
+        while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
+            let nl = start + rel;
+            let line = String::from_utf8_lossy(&buf[start..nl]);
             self.process_line(&line);
+            start = nl + 1;
         }
+        if start > 0 {
+            buf.drain(..start);
+        }
+        self.line_buf = buf;
     }
 
     /// Finalizes extraction after all chunks have been received.
-    pub fn finish(&mut self, full_bytes_fallback: Option<&[u8]>) -> Option<RawUsageMetadata> {
+    pub fn finish(&mut self) -> Option<RawUsageMetadata> {
         if !self.line_buf.is_empty() {
-            let remaining = String::from_utf8_lossy(&self.line_buf).into_owned();
-            self.line_buf.clear();
+            let buf = std::mem::take(&mut self.line_buf);
+            let remaining = String::from_utf8_lossy(&buf);
             self.process_line(&remaining);
         }
 
-        if !self.found_usage {
-            let owned_fallback = std::mem::take(&mut self.raw_fallback_buf);
-            let fallback = full_bytes_fallback.or({
-                if !owned_fallback.is_empty() {
-                    Some(owned_fallback.as_slice())
-                } else {
-                    None
-                }
-            });
-            if let Some(full) = fallback
-                && let Ok(text) = std::str::from_utf8(full)
-            {
-                let trimmed = text.trim();
-                let json_candidate = trimmed
-                    .strip_prefix("data:")
-                    .map(str::trim)
-                    .unwrap_or(trimmed);
-                self.inspect_json_str(json_candidate);
-            }
+        let owned_fallback = std::mem::take(&mut self.raw_fallback_buf);
+        if !self.found_usage
+            && !owned_fallback.is_empty()
+            && let Ok(text) = std::str::from_utf8(&owned_fallback)
+        {
+            let trimmed = text.trim();
+            let json_candidate = trimmed
+                .strip_prefix("data:")
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            self.inspect_json_str(json_candidate);
         }
 
         if self.found_usage || self.usage.has_any_tokens() {
@@ -237,7 +226,7 @@ pub fn extract_usage_from_chunks(chunks: &[Bytes]) -> (Option<RawUsageMetadata>,
         extractor.feed_chunk(chunk);
     }
 
-    let usage = extractor.finish(None);
+    let usage = extractor.finish();
     (usage, extractor.model_version)
 }
 
@@ -434,36 +423,6 @@ impl DerefMut for SessionUsageStats {
     }
 }
 
-/// A single real-time tracing log entry streamed by `GET /logs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogEntry {
-    pub id: u64,
-    pub timestamp_secs: u64,
-    pub level: String,
-    pub target: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
-/// Incremental SSE event payload streamed by `GET /logs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum LogStreamEvent {
-    /// Full replacement of the buffered log list (sent on initial connect, reset, or lag resync).
-    Snapshot { entries: Vec<LogEntry> },
-    /// Incremental batch of newly appended log entries.
-    Append { entries: Vec<LogEntry> },
-}
-
-/// Server-side cursor tracking a `GET /logs` SSE subscriber's position in the log buffer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LogStreamCursor {
-    generation: u64,
-    last_id: u64,
-    initialized: bool,
-}
-
 /// Point-in-time JSON payload streamed by `GET /usage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageSnapshot {
@@ -496,6 +455,15 @@ struct SessionEntry {
     last_activity_seq: u64,
     stats: SessionUsageStats,
     track_pid_liveness: bool,
+}
+
+impl SessionEntry {
+    fn has_exited_process(&self) -> bool {
+        self.stats.active
+            && self.track_pid_liveness
+            && self.stats.active_requests == 0
+            && self.stats.pid.is_some_and(|p| !is_pid_alive(p))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -552,25 +520,6 @@ impl UsageInner {
     }
 }
 
-#[derive(Debug)]
-struct LogBuffer {
-    next_id: u64,
-    generation: u64,
-    evicted_through_id: u64,
-    entries: VecDeque<LogEntry>,
-}
-
-impl Default for LogBuffer {
-    fn default() -> Self {
-        Self {
-            next_id: 1,
-            generation: 0,
-            evicted_through_id: 0,
-            entries: VecDeque::new(),
-        }
-    }
-}
-
 /// Thread-safe live usage, cost, and log tracker shared across proxy handlers.
 pub struct UsageTracker {
     started_at: Instant,
@@ -578,9 +527,8 @@ pub struct UsageTracker {
     buffer_enabled: AtomicBool,
     pricing: RwLock<PricingTable>,
     inner: RwLock<UsageInner>,
-    logs: RwLock<LogBuffer>,
+    logs: Arc<LogStore>,
     usage_change_tx: tokio::sync::watch::Sender<u64>,
-    log_change_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for UsageTracker {
@@ -591,17 +539,16 @@ impl Default for UsageTracker {
 
 impl UsageTracker {
     pub fn new(pricing: PricingTable) -> Self {
+        let started_at = Instant::now();
         let (usage_change_tx, _) = tokio::sync::watch::channel(0u64);
-        let (log_change_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
-            started_at: Instant::now(),
+            started_at,
             next_request_id: AtomicU64::new(1),
             buffer_enabled: AtomicBool::new(false),
             pricing: RwLock::new(pricing),
             inner: RwLock::new(UsageInner::default()),
-            logs: RwLock::new(LogBuffer::default()),
+            logs: Arc::new(LogStore::new(started_at)),
             usage_change_tx,
-            log_change_tx,
         }
     }
 
@@ -643,11 +590,6 @@ impl UsageTracker {
             .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
-    fn notify_log_change(&self) {
-        self.log_change_tx
-            .send_modify(|seq| *seq = seq.wrapping_add(1));
-    }
-
     /// Subscribes to live usage/cost state change notifications for `GET /usage` SSE streaming.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.usage_change_tx.subscribe()
@@ -655,15 +597,12 @@ impl UsageTracker {
 
     /// Subscribes to live log notifications for `GET /logs` SSE streaming.
     pub fn subscribe_logs(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.log_change_tx.subscribe()
+        self.logs.subscribe()
     }
 
-    /// Registers this `UsageTracker` as a sink for real-time `tracing` log events.
-    pub fn register_global_logger(self: &Arc<Self>) {
-        if let Ok(mut list) = global_log_trackers().write() {
-            list.retain(|w| w.strong_count() > 0);
-            list.push(Arc::downgrade(self));
-        }
+    /// Registers this `UsageTracker`'s log store as a sink for real-time `tracing` log events.
+    pub fn register_global_logger(&self) {
+        self.logs.register_global();
     }
 
     /// Spawns a background task that monitors OS-level process liveness for active sessions
@@ -693,27 +632,24 @@ impl UsageTracker {
     }
 
     fn reap_exited_sessions(&self, notify: bool) {
-        let has_exited = self.inner.read().ok().is_some_and(|inner| {
-            inner.sessions.values().any(|e| {
-                e.stats.active
-                    && e.track_pid_liveness
-                    && e.stats.active_requests == 0
-                    && e.stats.pid.is_some_and(|p| !is_pid_alive(p))
-            })
-        });
+        let has_exited = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .values()
+            .any(SessionEntry::has_exited_process);
 
         if !has_exited {
             return;
         }
 
         let mut exited_sessions = Vec::new();
-        if let Ok(mut inner) = self.inner.write() {
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             for entry in inner.sessions.values_mut() {
-                if entry.stats.active
-                    && entry.track_pid_liveness
-                    && entry.stats.active_requests == 0
+                if entry.has_exited_process()
                     && let Some(pid) = entry.stats.pid
-                    && !is_pid_alive(pid)
                 {
                     entry.stats.active = false;
                     entry.track_pid_liveness = false;
@@ -740,7 +676,7 @@ impl UsageTracker {
 
     /// Appends a real-time log entry and notifies `GET /logs` SSE subscribers.
     pub fn record_log(&self, level: &str, target: &str, message: impl Into<String>) {
-        self.record_log_with_session(level, target, None, message);
+        self.logs.record(level, target, None, message);
     }
 
     /// Appends a real-time log entry associated with an optional `session_id` and notifies `GET /logs` subscribers.
@@ -751,87 +687,36 @@ impl UsageTracker {
         session_id: Option<String>,
         message: impl Into<String>,
     ) {
-        let timestamp_secs = self.started_at.elapsed().as_secs();
-        if let Ok(mut buf) = self.logs.write() {
-            let log_id = buf.next_id;
-            buf.next_id = buf.next_id.saturating_add(1);
-            buf.entries.push_back(LogEntry {
-                id: log_id,
-                timestamp_secs,
-                level: level.to_string(),
-                target: target.to_string(),
-                message: message.into(),
-                session_id,
-            });
-            while buf.entries.len() > MAX_LOG_ENTRIES {
-                if let Some(evicted) = buf.entries.pop_front() {
-                    buf.evicted_through_id = evicted.id;
-                }
-            }
-        }
-        self.notify_log_change();
+        self.logs.record(level, target, session_id, message);
     }
 
     /// Returns a snapshot of all buffered log entries for the `/logs` endpoint.
     pub fn logs_snapshot(&self) -> Vec<LogEntry> {
-        match self.logs.read() {
-            Ok(buf) => buf.entries.iter().cloned().collect(),
-            Err(_) => Vec::new(),
-        }
+        self.logs.snapshot()
     }
 
     /// Computes the next incremental [`LogStreamEvent`] for a subscriber at `cursor`,
     /// advancing `cursor` in place. Returns `None` if no new log changes have occurred.
     pub fn next_log_stream_event(&self, cursor: &mut LogStreamCursor) -> Option<LogStreamEvent> {
-        let buf = self.logs.read().ok()?;
-        let latest_id = buf.entries.back().map_or(0, |e| e.id);
-
-        if !cursor.initialized
-            || buf.generation != cursor.generation
-            || buf.evicted_through_id > cursor.last_id
-        {
-            cursor.initialized = true;
-            cursor.generation = buf.generation;
-            cursor.last_id = latest_id;
-            return Some(LogStreamEvent::Snapshot {
-                entries: buf.entries.iter().cloned().collect(),
-            });
-        }
-
-        if latest_id <= cursor.last_id {
-            return None;
-        }
-
-        let new_count = buf
-            .entries
-            .iter()
-            .rev()
-            .take_while(|e| e.id > cursor.last_id)
-            .count();
-        let start_idx = buf.entries.len().saturating_sub(new_count);
-        let entries: Vec<LogEntry> = buf.entries.range(start_idx..).cloned().collect();
-        cursor.last_id = latest_id;
-        Some(LogStreamEvent::Append { entries })
+        self.logs.next_event(cursor)
     }
 
     /// Replaces the pricing table (e.g. after live pricing discovery completes).
     pub fn set_pricing(&self, pricing: PricingTable) {
-        if let Ok(mut guard) = self.pricing.write() {
-            *guard = pricing;
-        }
+        *self.pricing.write().unwrap_or_else(|e| e.into_inner()) = pricing;
         self.notify_usage_change();
     }
 
     /// Marks an existing session as exited (`active = false`) while preserving its accumulated stats.
     pub fn mark_session_exited(&self, session_id: &str) -> bool {
-        let mut label_opt = None;
-        if let Ok(mut inner) = self.inner.write()
-            && let Some(entry) = inner.sessions.get_mut(session_id)
-        {
-            entry.stats.active = false;
-            entry.track_pid_liveness = false;
-            label_opt = Some(entry.stats.label.clone());
-        }
+        let label_opt = {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            inner.sessions.get_mut(session_id).map(|entry| {
+                entry.stats.active = false;
+                entry.track_pid_liveness = false;
+                entry.stats.label.clone()
+            })
+        };
 
         if let Some(label) = label_opt {
             info!(
@@ -859,19 +744,14 @@ impl UsageTracker {
         );
     }
 
-    /// Marks the start of an in-flight proxy request and returns an RAII guard that
-    /// decrements `active_requests` when dropped.
-    pub fn begin_request(self: &Arc<Self>) -> ActiveRequestGuard {
-        self.begin_session_request(None)
-    }
-
     /// Marks the start of an in-flight proxy request for an optional session and returns an RAII guard.
     pub fn begin_session_request(
         self: &Arc<Self>,
         session: Option<&SessionMeta>,
     ) -> ActiveRequestGuard {
         let mut started_new = false;
-        let session_id = if let Ok(mut inner) = self.inner.write() {
+        let session_id = {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             inner.global.begin_request();
             if let Some(meta) = session {
                 let (entry, is_new) = inner.ensure_session_entry(meta, true);
@@ -881,8 +761,6 @@ impl UsageTracker {
             } else {
                 None
             }
-        } else {
-            session.map(|m| m.id.clone())
         };
 
         if started_new && let Some(meta) = session {
@@ -896,15 +774,11 @@ impl UsageTracker {
         }
     }
 
-    /// Increments the global retry counter when a request attempt is retried.
-    pub fn record_retry(&self) {
-        self.record_session_retry(None);
-    }
-
     /// Increments the global and per-session retry counter when a request attempt is retried.
     pub fn record_session_retry(&self, session: Option<&SessionMeta>) {
         let mut started_new = false;
-        if let Ok(mut inner) = self.inner.write() {
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             inner.global.record_retry();
             if let Some(meta) = session {
                 let (entry, is_new) = inner.ensure_session_entry(meta, false);
@@ -916,18 +790,6 @@ impl UsageTracker {
             Self::log_session_started(meta);
         }
         self.notify_usage_change();
-    }
-
-    /// Records a completed request along with its extracted token usage (if any).
-    pub fn record_completed_request(
-        &self,
-        model: &str,
-        status: u16,
-        retries: u32,
-        duration: Duration,
-        raw_usage: Option<&RawUsageMetadata>,
-    ) {
-        self.record_session_completed_request(None, model, status, retries, duration, raw_usage);
     }
 
     /// Records a completed request for an optional session along with its extracted token usage.
@@ -950,8 +812,8 @@ impl UsageTracker {
         let pricing = self
             .pricing
             .read()
-            .ok()
-            .and_then(|table| table.lookup(&canonical_model));
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(&canonical_model);
 
         let usage = raw_usage.cloned().unwrap_or_default();
         let cost = pricing
@@ -969,7 +831,8 @@ impl UsageTracker {
 
         let has_pricing = pricing.is_some();
         let mut started_new = false;
-        if let Ok(mut inner) = self.inner.write() {
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             inner.global.record_completed(
                 &canonical_model,
                 is_ok,
@@ -1003,39 +866,31 @@ impl UsageTracker {
             String::new()
         };
 
+        let summary = format!(
+            "Request #{} [{}] status={} duration={}ms retries={} | in={} (uncached={}, cached={}) out={} (think={}){}",
+            req_id,
+            canonical_model,
+            status,
+            duration.as_millis(),
+            retries,
+            usage.input_tokens(),
+            usage.uncached_input_tokens(),
+            usage.cached_input_tokens(),
+            usage.output_tokens(),
+            usage.thoughts_token_count,
+            cost_suffix
+        );
+
         if let Some(meta) = session {
             info!(
                 session_id = %meta.id,
-                "[#{} {}] Request #{} [{}] status={} duration={}ms retries={} | in={} (uncached={}, cached={}) out={} (think={}){}",
+                "[#{} {}] {}",
                 meta.short_id(),
                 meta.label,
-                req_id,
-                canonical_model,
-                status,
-                duration.as_millis(),
-                retries,
-                usage.input_tokens(),
-                usage.uncached_input_tokens(),
-                usage.cached_input_tokens(),
-                usage.output_tokens(),
-                usage.thoughts_token_count,
-                cost_suffix
+                summary
             );
         } else {
-            info!(
-                "Request #{} [{}] status={} duration={}ms retries={} | in={} (uncached={}, cached={}) out={} (think={}){}",
-                req_id,
-                canonical_model,
-                status,
-                duration.as_millis(),
-                retries,
-                usage.input_tokens(),
-                usage.uncached_input_tokens(),
-                usage.cached_input_tokens(),
-                usage.output_tokens(),
-                usage.thoughts_token_count,
-                cost_suffix
-            );
+            info!("{}", summary);
         }
         self.notify_usage_change();
     }
@@ -1044,7 +899,8 @@ impl UsageTracker {
     /// Exited sessions are removed while active sessions are retained with zeroed counters.
     pub fn reset(&self) {
         self.next_request_id.store(1, Ordering::Relaxed);
-        if let Ok(mut inner) = self.inner.write() {
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             inner.global.reset_completed();
             inner
                 .sessions
@@ -1053,20 +909,15 @@ impl UsageTracker {
                 entry.stats.reset_completed();
             }
         }
-        if let Ok(mut buf) = self.logs.write() {
-            buf.entries.clear();
-            buf.next_id = 1;
-            buf.generation = buf.generation.wrapping_add(1);
-            buf.evicted_through_id = 0;
-        }
+        self.logs.clear();
         self.notify_usage_change();
-        self.notify_log_change();
     }
 
     /// Resets a single session's accumulated stats (or removes the session if it has already exited),
     /// subtracting its contribution from the global totals.
     pub fn reset_session(&self, session_id: &str) {
-        let existed = if let Ok(mut inner) = self.inner.write() {
+        let existed = {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = inner.sessions.get_mut(session_id) {
                 let removed_stats = entry.stats.stats.clone();
                 let keep_session = entry.stats.active || entry.stats.active_requests > 0;
@@ -1082,30 +933,14 @@ impl UsageTracker {
             } else {
                 false
             }
-        } else {
-            false
         };
 
         if !existed {
             return;
         }
 
-        let mut removed_any_logs = false;
-        if let Ok(mut buf) = self.logs.write() {
-            let before = buf.entries.len();
-            buf.entries
-                .retain(|l| l.session_id.as_deref() != Some(session_id));
-            if buf.entries.len() != before {
-                buf.generation = buf.generation.wrapping_add(1);
-                buf.evicted_through_id = 0;
-                removed_any_logs = true;
-            }
-        }
-
+        self.logs.remove_session(session_id);
         self.notify_usage_change();
-        if removed_any_logs {
-            self.notify_log_change();
-        }
     }
 
     /// Returns a point-in-time [`UsageSnapshot`] for the `/usage` endpoint.
@@ -1115,26 +950,25 @@ impl UsageTracker {
         let pricing_source = self
             .pricing
             .read()
-            .map(|p| p.source.clone())
-            .unwrap_or_else(|_| "none".to_string());
+            .unwrap_or_else(|e| e.into_inner())
+            .source
+            .clone();
 
-        let (stats, sessions) = match self.inner.read() {
-            Ok(inner) => {
-                let mut entries: Vec<(u64, SessionUsageStats)> = inner
-                    .sessions
-                    .values()
-                    .map(|e| (e.last_activity_seq, e.stats.clone()))
-                    .collect();
-                entries.sort_by(|a, b| {
-                    b.1.active
-                        .cmp(&a.1.active)
-                        .then_with(|| b.0.cmp(&a.0))
-                        .then_with(|| a.1.id.cmp(&b.1.id))
-                });
-                let sessions = entries.into_iter().map(|(_, s)| s).collect();
-                (inner.global.clone(), sessions)
-            }
-            Err(_) => (ScopeUsageStats::default(), Vec::new()),
+        let (stats, sessions) = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let mut entries: Vec<(u64, SessionUsageStats)> = inner
+                .sessions
+                .values()
+                .map(|e| (e.last_activity_seq, e.stats.clone()))
+                .collect();
+            entries.sort_by(|a, b| {
+                b.1.active
+                    .cmp(&a.1.active)
+                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+            });
+            let sessions = entries.into_iter().map(|(_, s)| s).collect();
+            (inner.global.clone(), sessions)
         };
 
         UsageSnapshot {
@@ -1147,156 +981,6 @@ impl UsageTracker {
     }
 }
 
-fn global_log_trackers() -> &'static RwLock<Vec<Weak<UsageTracker>>> {
-    static TRACKERS: OnceLock<RwLock<Vec<Weak<UsageTracker>>>> = OnceLock::new();
-    TRACKERS.get_or_init(|| RwLock::new(Vec::new()))
-}
-
-#[derive(Clone, Debug)]
-struct SpanSessionId(String);
-
-#[derive(Default)]
-struct SessionFieldVisitor {
-    session_id: Option<String>,
-}
-
-impl tracing::field::Visit for SessionFieldVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "session_id" {
-            let s = format!("{:?}", value).trim_matches('"').to_string();
-            if !s.is_empty() {
-                self.session_id = Some(s);
-            }
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "session_id" && !value.is_empty() {
-            self.session_id = Some(value.to_string());
-        }
-    }
-}
-
-#[derive(Default)]
-struct LogEventVisitor {
-    message: String,
-    session_id: Option<String>,
-    fields: Vec<String>,
-}
-
-impl tracing::field::Visit for LogEventVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{:?}", value);
-        } else if field.name() == "session_id" {
-            let s = format!("{:?}", value).trim_matches('"').to_string();
-            if !s.is_empty() {
-                self.session_id = Some(s);
-            }
-        } else {
-            self.fields.push(format!("{}={:?}", field.name(), value));
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            self.message = value.to_string();
-        } else if field.name() == "session_id" {
-            if !value.is_empty() {
-                self.session_id = Some(value.to_string());
-            }
-        } else {
-            self.fields.push(format!("{}={}", field.name(), value));
-        }
-    }
-}
-
-/// A `tracing_subscriber::Layer` that routes `agy_gyro` log events into active [`UsageTracker`] instances.
-pub struct UsageLogLayer;
-
-impl<S> tracing_subscriber::Layer<S> for UsageLogLayer
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-{
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::span::Id,
-        ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let mut visitor = SessionFieldVisitor::default();
-        attrs.record(&mut visitor);
-        if let Some(sid) = visitor.session_id
-            && let Some(span) = ctx.span(id)
-        {
-            span.extensions_mut().insert(SpanSessionId(sid));
-        }
-    }
-
-    fn on_record(
-        &self,
-        id: &tracing::span::Id,
-        values: &tracing::span::Record<'_>,
-        ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let mut visitor = SessionFieldVisitor::default();
-        values.record(&mut visitor);
-        if let Some(sid) = visitor.session_id
-            && let Some(span) = ctx.span(id)
-        {
-            span.extensions_mut().insert(SpanSessionId(sid));
-        }
-    }
-
-    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        let meta = event.metadata();
-        if !meta.target().starts_with("agy_gyro") {
-            return;
-        }
-
-        let trackers: Vec<Arc<UsageTracker>> = match global_log_trackers().read() {
-            Ok(list) => list.iter().filter_map(Weak::upgrade).collect(),
-            Err(_) => return,
-        };
-        if trackers.is_empty() {
-            return;
-        }
-
-        let mut visitor = LogEventVisitor::default();
-        event.record(&mut visitor);
-
-        let session_id = visitor.session_id.or_else(|| {
-            ctx.event_scope(event).and_then(|scope| {
-                for span in scope {
-                    if let Some(ext) = span.extensions().get::<SpanSessionId>() {
-                        return Some(ext.0.clone());
-                    }
-                }
-                None
-            })
-        });
-
-        let text = if visitor.fields.is_empty() {
-            visitor.message
-        } else if visitor.message.is_empty() {
-            visitor.fields.join(" ")
-        } else {
-            format!("{} {}", visitor.message, visitor.fields.join(" "))
-        };
-
-        if !text.is_empty() {
-            for tracker in trackers {
-                tracker.record_log_with_session(
-                    meta.level().as_str(),
-                    meta.target(),
-                    session_id.clone(),
-                    text.clone(),
-                );
-            }
-        }
-    }
-}
-
 pub struct ActiveRequestGuard {
     tracker: Arc<UsageTracker>,
     session_id: Option<String>,
@@ -1304,7 +988,12 @@ pub struct ActiveRequestGuard {
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.tracker.inner.write() {
+        {
+            let mut inner = self
+                .tracker
+                .inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             inner.global.end_request();
             if let Some(ref sid) = self.session_id
                 && let Some(entry) = inner.sessions.get_mut(sid)
@@ -1319,6 +1008,8 @@ impl Drop for ActiveRequestGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logs::MAX_LOG_ENTRIES;
+    use crate::session::{format_session_api_key, generate_session_uuid, parse_session_api_key};
 
     #[test]
     fn test_extract_usage_from_sse_and_json_chunks() {
@@ -1349,9 +1040,7 @@ mod tests {
         let mut ext = StreamUsageExtractor::new();
         ext.feed_chunk(&raw_bytes[..split_at]);
         ext.feed_chunk(&raw_bytes[split_at..]);
-        let ml_usage = ext
-            .finish(None)
-            .expect("multi-line JSON usage should parse");
+        let ml_usage = ext.finish().expect("multi-line JSON usage should parse");
         assert_eq!(ext.model_version.as_deref(), Some("gemini-2.5-pro"));
         assert_eq!(ml_usage.input_tokens(), 2500);
         assert_eq!(ml_usage.output_tokens(), 500);
