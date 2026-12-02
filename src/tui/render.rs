@@ -424,22 +424,58 @@ fn render_summary_cards(frame: &mut Frame, area: Rect, state: &DashboardState) {
     );
 }
 
+fn compute_table_widths<const N: usize>(
+    content_widths: [usize; N],
+    inner_width: usize,
+    column_spacing: usize,
+) -> [Constraint; N] {
+    let mut widths = content_widths;
+    let budget = inner_width.saturating_sub(N.saturating_sub(1) * column_spacing);
+    let mut total: usize = widths.iter().sum();
+
+    if total <= budget {
+        let extra = budget - total;
+        let flex_cols = N.saturating_sub(1);
+        if let Some(per_col) = extra.checked_div(flex_cols) {
+            let rem = extra % flex_cols;
+            for (i, w) in widths.iter_mut().take(flex_cols).enumerate() {
+                *w += per_col + usize::from(i < rem);
+            }
+        }
+    } else {
+        while total > budget {
+            let Some((widest_idx, _)) = widths.iter().enumerate().max_by_key(|&(_, w)| w) else {
+                break;
+            };
+            if widths[widest_idx] <= 1 {
+                break;
+            }
+            widths[widest_idx] -= 1;
+            total -= 1;
+        }
+    }
+
+    widths.map(|w| Constraint::Length(w as u16))
+}
+
 fn render_models_table(frame: &mut Frame, area: Rect, state: &DashboardState) {
-    let header_cells = [
+    const MODEL_TABLE_HEADERS: [&str; 11] = [
         "Model",
         "Reqs",
-        "Input Tok",
-        "Uncached In",
-        "Cached In (Hit%)",
-        "Output (Think)",
-        "Input $",
-        "Cached $",
-        "Output $",
+        "Input",
+        "Uncached",
+        "Cached (%)",
+        "Out (Think)",
+        "In $",
+        "Cache $",
+        "Out $",
         "Total $",
-        "Rates ($/1M In/Cache/Out)",
-    ]
-    .into_iter()
-    .map(|h| {
+        "Rates ($/1M)",
+    ];
+    const COLUMN_SPACING: usize = 1;
+
+    let mut col_widths = MODEL_TABLE_HEADERS.map(|h| Span::raw(h).width());
+    let header_cells = MODEL_TABLE_HEADERS.into_iter().map(|h| {
         Cell::from(h).style(
             Style::default()
                 .fg(Color::Cyan)
@@ -451,19 +487,23 @@ fn render_models_table(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let models = state.sorted_models();
 
     let rows: Vec<Row> = if models.is_empty() {
-        vec![Row::new(vec![
-            Cell::from("No model requests recorded yet"),
-            Cell::from("-"),
-            Cell::from("0"),
-            Cell::from("0"),
-            Cell::from("0 (0.0%)"),
-            Cell::from("0 (0)"),
-            Cell::from("$0.0000"),
-            Cell::from("$0.0000"),
-            Cell::from("$0.0000"),
-            Cell::from("$0.0000"),
-            Cell::from("-"),
-        ])]
+        let empty_row: [&str; 11] = [
+            "No model requests recorded yet",
+            "-",
+            "0",
+            "0",
+            "0 (0.0%)",
+            "0 (0)",
+            "$0.0000",
+            "$0.0000",
+            "$0.0000",
+            "$0.0000",
+            "-",
+        ];
+        for (col, text) in empty_row.iter().enumerate() {
+            col_widths[col] = col_widths[col].max(Span::raw(*text).width());
+        }
+        vec![Row::new(empty_row.into_iter().map(Cell::from))]
     } else {
         models
             .iter()
@@ -486,6 +526,36 @@ fn render_models_table(frame: &mut Frame, area: Rect, state: &DashboardState) {
                     ),
                     None => "n/a".to_string(),
                 };
+                let input_str = format_number(t.input_tokens);
+                let uncached_str = format_number(t.uncached_input_tokens);
+                let cached_str =
+                    format!("{} ({:.0}%)", format_number(t.cached_input_tokens), hit_pct);
+                let output_str = format!(
+                    "{} ({})",
+                    format_number(t.output_tokens),
+                    format_number(t.thoughts_tokens)
+                );
+                let uncached_cost_str = format_usd(t.uncached_input_cost_usd);
+                let cached_cost_str = format_usd(t.cached_input_cost_usd);
+                let output_cost_str = format_usd(t.output_cost_usd);
+                let total_cost_str = format_usd(t.total_cost_usd);
+
+                let texts = [
+                    m.model.as_str(),
+                    req_str.as_str(),
+                    input_str.as_str(),
+                    uncached_str.as_str(),
+                    cached_str.as_str(),
+                    output_str.as_str(),
+                    uncached_cost_str.as_str(),
+                    cached_cost_str.as_str(),
+                    output_cost_str.as_str(),
+                    total_cost_str.as_str(),
+                    rates_str.as_str(),
+                ];
+                for (col, text) in texts.iter().enumerate() {
+                    col_widths[col] = col_widths[col].max(Span::raw(*text).width());
+                }
 
                 Row::new(vec![
                     Cell::from(m.model.as_str()).style(
@@ -494,23 +564,14 @@ fn render_models_table(frame: &mut Frame, area: Rect, state: &DashboardState) {
                             .add_modifier(Modifier::BOLD),
                     ),
                     Cell::from(req_str),
-                    Cell::from(format_number(t.input_tokens)),
-                    Cell::from(format_number(t.uncached_input_tokens)),
-                    Cell::from(format!(
-                        "{} ({:.0}%)",
-                        format_number(t.cached_input_tokens),
-                        hit_pct
-                    ))
-                    .style(Style::default().fg(Color::Magenta)),
-                    Cell::from(format!(
-                        "{} ({})",
-                        format_number(t.output_tokens),
-                        format_number(t.thoughts_tokens)
-                    )),
-                    Cell::from(format_usd(t.uncached_input_cost_usd)),
-                    Cell::from(format_usd(t.cached_input_cost_usd)),
-                    Cell::from(format_usd(t.output_cost_usd)),
-                    Cell::from(format_usd(t.total_cost_usd)).style(
+                    Cell::from(input_str),
+                    Cell::from(uncached_str),
+                    Cell::from(cached_str).style(Style::default().fg(Color::Magenta)),
+                    Cell::from(output_str),
+                    Cell::from(uncached_cost_str),
+                    Cell::from(cached_cost_str),
+                    Cell::from(output_cost_str),
+                    Cell::from(total_cost_str).style(
                         Style::default()
                             .fg(Color::LightGreen)
                             .add_modifier(Modifier::BOLD),
@@ -521,26 +582,18 @@ fn render_models_table(frame: &mut Frame, area: Rect, state: &DashboardState) {
             .collect()
     };
 
-    let widths = [
-        Constraint::Min(20),
-        Constraint::Length(8),
-        Constraint::Length(12),
-        Constraint::Length(12),
-        Constraint::Length(17),
-        Constraint::Length(16),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(25),
-    ];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let widths = compute_table_widths(col_widths, inner_width, COLUMN_SPACING);
 
-    let table = Table::new(rows, widths).header(header).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::White))
-            .title(" Per-Model Token Usage & Price Breakdown "),
-    );
+    let table = Table::new(rows, widths)
+        .header(header)
+        .column_spacing(COLUMN_SPACING as u16)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::White))
+                .title(" Per-Model Token Usage & Price Breakdown "),
+        );
 
     frame.render_widget(table, area);
 }

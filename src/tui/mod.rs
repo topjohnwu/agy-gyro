@@ -703,8 +703,11 @@ mod tests {
         assert!(rendered.contains("#1 agy-gyro (48210)"));
         assert!(rendered.contains("gemini-4-argon"));
         assert!(rendered.contains("150,000"));
-        assert!(rendered.contains("120,000"));
+        assert!(rendered.contains("120,000 (80%)"));
+        assert!(rendered.contains("10,000 (6,000)"));
         assert!(rendered.contains("$0.1720"));
+        assert!(rendered.contains("$2.00 / $0.100 / $10.00"));
+        assert!(rendered.contains("Rates ($/1M)"));
         assert!(!rendered.contains("Recent Requests Activity"));
         assert!(rendered.contains("Live Gateway Logs"));
         assert!(rendered.contains("Request #5 [gemini-4-argon] status=200"));
