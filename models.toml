@@ -2,10 +2,10 @@
 # Fetched dynamically from GitHub on startup and session refresh,
 # with the bundled copy used as a fallback if GitHub is unreachable.
 # Only fetched rules with a strictly higher `version` than the active copy are applied.
-version = 1
+version = 2
 
-# Keywords identifying preview, lite, rolling-alias, or non-text/specialized Gemini
-# variants excluded when discovering core reasoning models from /v1beta/models.
+# Keywords identifying preview, lite, rolling-alias, duplicate-alias, or non-text/specialized
+# Gemini variants excluded when discovering core reasoning models from /v1beta/models.
 non_core_keywords = [
     "-preview",
     "-lite",
@@ -21,6 +21,8 @@ non_core_keywords = [
     "-robotics",
     "-computer-use",
     "-embedding",
+    "-decision",
+    "gemini-4-helium",
 ]
 
 # Default thinking effort suffixes for core Gemini models (first entry is the default).
@@ -29,7 +31,7 @@ default_efforts = ["medium", "high", "low"]
 # Ordered effort override rules (first matching rule wins; matches if model ID contains
 # any substring in `match`).
 [[effort_rules]]
-match = ["hydrogen", "neon"]
+match = ["helium", "hydrogen", "neon"]
 efforts = ["high", "xhigh", "medium", "low"]
 
 [[effort_rules]]
@@ -43,4 +45,4 @@ display_name = "Orchestrator"
 # Ordered by preference: highest-priority available planner is used for token limits
 # and direct fallback routing.
 planner_models = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
-executor_models = ["gemini-4-hydrogen"]
+executor_models = ["gemini-helium", "gemini-4-hydrogen"]

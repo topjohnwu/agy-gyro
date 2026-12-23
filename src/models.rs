@@ -740,6 +740,7 @@ mod tests {
     #[test]
     fn test_expand_gateway_models_orders_efforts_and_preserves_upstream_metadata() {
         let base_models = [
+            "gemini-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
             "gemini-4-hydrogen",
@@ -756,6 +757,10 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gemini-helium-high",
+                "gemini-helium-xhigh",
+                "gemini-helium-medium",
+                "gemini-helium-low",
                 "gemini-4-neon-high",
                 "gemini-4-neon-xhigh",
                 "gemini-4-neon-medium",
@@ -780,10 +785,14 @@ mod tests {
         );
         assert_eq!(
             expanded[1].display_name.as_deref(),
+            Some("Gemini Helium (XHigh)")
+        );
+        assert_eq!(
+            expanded[5].display_name.as_deref(),
             Some("Gemini 4 Neon (XHigh)")
         );
         assert_eq!(
-            expanded[8].display_name.as_deref(),
+            expanded[12].display_name.as_deref(),
             Some("Gemini 4 Hydrogen (XHigh)")
         );
         assert_eq!(
@@ -895,6 +904,15 @@ mod tests {
 
         let executor_only = expand_gateway_models(&[test_model("gemini-4-hydrogen")], rules);
         assert!(executor_only.iter().all(|m| m.id() != orch_id));
+
+        let helium_only = expand_gateway_models(&[test_model("gemini-helium")], rules);
+        assert!(helium_only.iter().all(|m| m.id() != orch_id));
+
+        let neon_and_helium = expand_gateway_models(
+            &[test_model("gemini-4-neon"), test_model("gemini-helium")],
+            rules,
+        );
+        assert!(neon_and_helium.iter().any(|m| m.id() == orch_id));
 
         let passthrough_orchestrator = expand_gateway_models(&[test_model(orch_id)], rules);
         assert_eq!(
@@ -1092,6 +1110,18 @@ mod tests {
                 ..Default::default()
             },
             GeminiModelInfo {
+                name: "models/gemini-helium".to_string(),
+                supported_generation_methods: vec!["generateContent".to_string()],
+                thinking: Some(true),
+                ..Default::default()
+            },
+            GeminiModelInfo {
+                name: "models/gemini-4-helium".to_string(),
+                supported_generation_methods: vec!["generateContent".to_string()],
+                thinking: Some(true),
+                ..Default::default()
+            },
+            GeminiModelInfo {
                 name: "models/gemini-99-pro".to_string(),
                 supported_generation_methods: vec!["generateContent".to_string()],
                 thinking: Some(true),
@@ -1105,6 +1135,7 @@ mod tests {
             filtered_ids,
             vec![
                 "gemini-99-pro",
+                "gemini-helium",
                 "gemini-4-argon",
                 "gemini-3.9-flash",
                 "gemini-3.8-flash",

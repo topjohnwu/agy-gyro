@@ -3119,8 +3119,11 @@ async fn test_run_app_launches_detached_and_tracks_lazy_desktop_session() {
 
 #[tokio::test]
 async fn test_dynamic_model_rules_fetch_refresh_and_fallback() {
+    use agy_gyro::models::ModelRules;
     use agy_gyro::proxy::{DaemonStatusResponse, ProxyState, create_router};
 
+    let v_next = ModelRules::bundled().version + 1;
+    let v_newer = v_next + 1;
     let mock_server = MockServer::start().await;
     let model = |id: &str| {
         serde_json::json!({
@@ -3150,8 +3153,9 @@ async fn test_dynamic_model_rules_fetch_refresh_and_fallback() {
         .await;
 
     for toml_body in [
-        r#"
-version = 2
+        format!(
+            r#"
+version = {v_next}
 non_core_keywords = ["-preview", "-blocked"]
 default_efforts = ["medium", "high", "low"]
 [[effort_rules]]
@@ -3162,9 +3166,11 @@ model_id = "gemini-pro-orchestrator"
 display_name = "Orchestrator"
 planner_models = ["gemini-5-krypton", "gemini-4-argon"]
 executor_models = ["gemini-5-helium"]
-"#,
-        r#"
-version = 3
+"#
+        ),
+        format!(
+            r#"
+version = {v_newer}
 non_core_keywords = ["-preview", "-blocked"]
 default_efforts = ["medium", "high", "low"]
 [[effort_rules]]
@@ -3175,10 +3181,12 @@ model_id = "gemini-pro-orchestrator"
 display_name = "Orchestrator"
 planner_models = ["gemini-4-argon", "gemini-5-krypton"]
 executor_models = ["gemini-5-helium"]
-"#,
-        // Older version (v2 < active v3) must be ignored in favor of newer active rules.
-        r#"
-version = 2
+"#
+        ),
+        // Older version (v_next < active v_newer) must be ignored in favor of newer active rules.
+        format!(
+            r#"
+version = {v_next}
 non_core_keywords = ["-preview"]
 default_efforts = ["low"]
 [orchestrator]
@@ -3186,7 +3194,8 @@ model_id = "gemini-pro-orchestrator"
 display_name = "Orchestrator"
 planner_models = ["gemini-5-krypton"]
 executor_models = ["gemini-5-helium"]
-"#,
+"#
+        ),
     ] {
         Mock::given(method("GET"))
             .and(path("/models.toml"))
