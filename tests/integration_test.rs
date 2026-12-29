@@ -585,7 +585,6 @@ async fn test_run_wrapper_executes_child_and_propagates_exit_code() {
                 test "$AGY_LLM_GATEWAY_WIRE_PROTOCOL" = "genai" &&
                 case "$AGY_LLM_GATEWAY_API_KEY" in "gyro:"*":$$:"*) ;; *) exit 1 ;; esac &&
                 test -z "$AGY_LLM_GATEWAY_MODELS" &&
-                test "$AGY_ENABLE_HUB" = "1" &&
                 exit 42
             "#,
         ])
@@ -3028,7 +3027,7 @@ async fn test_run_app_launches_detached_and_tracks_lazy_desktop_session() {
     std::fs::write(
         &mock_app,
         format!(
-            "#!/bin/sh\n{{\n  printf 'URL=%s\\n' \"$AGY_LLM_GATEWAY_URL\"\n  printf 'PROTO=%s\\n' \"$AGY_LLM_GATEWAY_WIRE_PROTOCOL\"\n  printf 'KEY=%s\\n' \"$AGY_LLM_GATEWAY_API_KEY\"\n  printf 'HUB=%s\\n' \"$AGY_ENABLE_HUB\"\n  printf 'ARGS=%s\\n' \"$*\"\n}} > \"{}\"\n",
+            "#!/bin/sh\n{{\n  printf 'URL=%s\\n' \"$AGY_LLM_GATEWAY_URL\"\n  printf 'PROTO=%s\\n' \"$AGY_LLM_GATEWAY_WIRE_PROTOCOL\"\n  printf 'KEY=%s\\n' \"$AGY_LLM_GATEWAY_API_KEY\"\n  printf 'ARGS=%s\\n' \"$*\"\n}} > \"{}\"\n",
             env_dump.display()
         ),
     )
@@ -3045,12 +3044,9 @@ async fn test_run_app_launches_detached_and_tracks_lazy_desktop_session() {
     )
     .unwrap();
 
-    // Even if AGY_ENABLE_HUB=1 is set in the caller's shell (e.g., inside an agy-gyro CLI session),
-    // `agy-gyro app` must strip it when launching the desktop app.
     let status = tokio::process::Command::new(env!("CARGO_BIN_EXE_agy-gyro"))
         .env("HOME", &temp_dir)
         .env("USERPROFILE", &temp_dir)
-        .env("AGY_ENABLE_HUB", "1")
         .args(["app", "--headless", "--ssh-host=dev"])
         .status()
         .await
@@ -3081,7 +3077,6 @@ async fn test_run_app_launches_detached_and_tracks_lazy_desktop_session() {
         "unexpected dump:\n{}",
         dump
     );
-    assert!(dump.contains("HUB=\n"), "unexpected dump:\n{}", dump);
     assert!(
         dump.contains("ARGS=--headless --ssh-host=dev"),
         "unexpected dump:\n{}",

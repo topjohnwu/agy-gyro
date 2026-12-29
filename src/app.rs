@@ -251,7 +251,6 @@ pub fn launch_app(
 
     let mut cmd = std::process::Command::new(exe);
     cmd.args(app_args)
-        .env_remove("AGY_ENABLE_HUB")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

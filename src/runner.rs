@@ -406,7 +406,6 @@ pub fn run_wrapper(
 
     let mut cmd = std::process::Command::new(&config.agy_path);
     cmd.args(&agy_args)
-        .env("AGY_ENABLE_HUB", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
