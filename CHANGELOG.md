@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.6] - 2026-12-29
+
+### Changed
+- **Dependency Updates**: Bumped `tokio` requirement from `1.54` to `1.55` (`1.54.1` -> `1.55.1`) and updated `Cargo.lock` dependencies, including replacing previously yanked versions of `pin-project-lite` (`0.2.18` -> `0.2.19`), `serde`, `serde_core`, and `serde_derive` (`1.0.229` -> `1.0.230`), as well as updates to `hyper` (`1.12.0` -> `1.13.1`), `http` (`1.5.0` -> `1.6.0`), `flate2` (`1.1.11` -> `1.2.0`), `rustls` (`0.23.46` -> `0.23.49`), `openssl-src` (`300.6.1+3.6.3` -> `400.1.0+4.1.0`), `serde_json` (`1.0.154` -> `1.0.157`), `tracing` (`0.1.44` -> `0.1.45`), `tracing-subscriber` (`0.3.23` -> `0.3.24`), `toml` (`1.2.2+spec-1.1.0` -> `1.2.3+spec-1.1.0`), `rand` (`0.10.4` -> `0.10.5`), `httpdate` (`1.0.3` -> `1.0.4`), and `libc` (`0.2.191` -> `0.2.192`).
+
 ## [0.2.5] - 2026-12-28
 
 ### Added
