@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-28
+
+### Added
+- **Dynamic Model Discovery Rules (`models.toml`)**: Extracted hardcoded model discovery mappings (non-core exclusion keywords, effort level rules, and orchestrator planner/executor lists) into `models.toml`, bundled as the compile-time fallback and dynamically fetched from GitHub on startup and session refresh. Added a monotonically increasing `version` field so fetched rules are only applied when strictly newer than the active copy.
+- **Gemini Helium Support**: Updated `models.toml` to version 2 to add `gemini-helium` to the `xhigh` effort rule (`high`, `xhigh`, `medium`, `low`), prioritize `gemini-helium` as the preferred Orchestrator executor ahead of `gemini-4-hydrogen`, and exclude duplicate/non-core `gemini-4-helium` and `-decision` models.
+
+### Changed
+- **Modularized Crate Architecture & Hot-Path Cleanup**: Split `src/proxy.rs` into `src/proxy/mod.rs` and `src/proxy/forward.rs`, extracted log ring-buffering and `UsageLogLayer` into `src/logs.rs`, split `src/tui.rs` into `src/tui/{mod,client,render}.rs`, consolidated model catalog locks into a single `RwLock` with `Arc` slices, trimmed unused `tokio` features and dead helpers, and avoided redundant JSON/untagged-enum parsing in stream error and usage extractors.
+
+### Fixed
+- **TUI Model Table Column Sizing**: Replaced fixed per-column lengths in the `Per-Model Token Usage & Price Breakdown` table with dynamic width calculation based on rendered headers and cells, distributing spare horizontal space evenly, trimming only the widest columns on narrow terminals, and shortening column headers.
+- **Retry Backoff Overflow**: Fixed a `u32` truncation overflow in `calculate_backoff` when `attempt >= 32`.
+
+### Removed
+- **`AGY_ENABLE_HUB` Environment Variable Handling**: Stopped exporting `AGY_ENABLE_HUB=1` when launching `agy` (and stopped stripping it when launching the desktop app) now that Hub mode is an official feature in `agy`, and removed the corresponding documentation from `README.md` (`--hub` arguments continue to be forwarded transparently).
+
 ## [0.2.4] - 2026-11-23
 
 ### Added
